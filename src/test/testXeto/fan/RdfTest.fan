@@ -55,7 +55,33 @@ class RdfTest : AbstractXetoTest
       verifyFalse(rdf.contains("temp:Inherited.results.wanted a rdfs:Class"), rdf)
       verifyFalse(rdf.contains("rdfs:subClassOf temp:Hot"), rdf)
       verifyEq(propertyShape(rdf, name + ".target").contains("sh:or"), name == "SugarLink", rdf)
+      reusable := RdfValidationShapes.compile(ns, lib.spec(name)).turtleShapes
+      memberClass := "sh:class <http://xeto.dev/rdf/${lib.name}-${lib.version}#Owner.results.wanted>"
+      verifyEq(reusable.contains(memberClass), name == "SugarLink", reusable)
     }
+  }
+
+  Void testSugarReferenceFittingDoesNotValidateTargetFields()
+  {
+    ns := createNamespace(["sys"])
+    lib := ns.compileTempLib(
+      Str<|Target: Dict { *hot: Marker, *label: Str }
+           Hot: Target <sugar> { hot, label: Str "default" }
+           Link: Dict { value: Ref<of:Hot>, values: MultiRef<of:Hot> }
+           Nested: Dict { value: Hot }|>)
+    link := RdfValidationShapes.compile(ns, lib.spec("Link")).turtleShapes
+    // Every structural candidate inherits the global hot Marker.
+    verify(link.contains("#Target>"), link)
+    verify(link.contains("sh:path <http://xeto.dev/rdf#hasMarker> ; sh:hasValue <http://xeto.dev/rdf/tag#hot>"), link)
+    verifyFalse(link.contains("#hasRefField>"), link)
+    verify(link.contains("sh:path <http://xeto.dev/rdf/tag#values>"), link)
+    verifyEq(countMatches(link, "sh:minCount 1 ;"), 2, link)
+    // The defaulted label is a validation requirement, not a fitting predicate.
+    verifyFalse(link.contains("tag#label>"), link)
+    verifyFalse(link.contains("sh:node <"), link)
+    nested := RdfValidationShapes.compile(ns, lib.spec("Nested")).turtleShapes
+    verify(nested.contains("sh:node <"), nested)
+    verify(nested.contains("sh:path <http://xeto.dev/rdf/tag#label>"), nested)
   }
 
   Void testStoredSpecReference()
@@ -68,6 +94,34 @@ class RdfTest : AbstractXetoTest
     verify(reading.contains("sys:spec temp:Child"), reading)
     verifyFalse(reading.contains("sys:hasRefField sys:spec"), reading)
     verifyFalse(reading.contains("sys:spec temp:Base"), reading)
+  }
+
+  Void testDeclaredAndInheritedSpecConstraintsUseSharedProperty()
+  {
+    ns := createNamespace(["sys"])
+    lib := ns.compileTempLib(
+      Str<|Record: Dict { spec: Ref }
+           Child: Record {}|>)
+    buf := Buf()
+    RdfExporter(ns, buf.out, Etc.dict1("schemaOnly", Marker.val)).start.lib(lib).end
+    schemaRdf := buf.flip.readAllStr.replace(lib.name, "temp")
+    ["Record", "Child"].each |name|
+    {
+      classShape := resourceBlock(schemaRdf, "temp:$name")
+      resultShapes := RdfValidationShapes.compile(ns, lib.spec(name))
+        .turtleShapes.replace(lib.name, "temp")
+      [classShape, resultShapes].each |shape|
+      {
+        verify(shape.contains("sh:path sys:spec"), shape)
+        verify(shape.contains("sh:nodeKind sh:IRI"), shape)
+        verify(shape.contains("sh:class rdfs:Class"), shape)
+        verify(shape.contains("sh:minCount 1"), shape)
+        verify(shape.contains("sh:maxCount 1"), shape)
+        verifyFalse(shape.contains("sh:path temp:Record.spec"), shape)
+        verifyFalse(shape.contains("sh:path temp:Child.spec"), shape)
+      }
+      verifyFalse(resultShapes.contains("sh:target"), resultShapes)
+    }
   }
 
   Void testLookupRecordIdCannotNameSpec()
@@ -175,16 +229,42 @@ class RdfTest : AbstractXetoTest
     env := FileEnv("scope", [stage].addAll(XetoEnv.cur.path))
     ns := env.resolveNamespace(["scope.outside"])
     baseLib := ns.lib("scope.base")
-    buf := Buf()
-    RdfExporter(ns, buf.out, Etc.dict0).start.spec(baseLib.spec("Probe")).end
-    shape := buf.flip.readAllStr
+    shape := RdfValidationShapes.compile(ns, baseLib.spec("Probe")).turtleShapes
     verify(shape.contains("#Open>"), shape)
     ns = env.resolveNamespace(["scope.first", "scope.second"])
     baseLib = ns.lib("scope.base")
     verifyErrMsg(UnsupportedErr#, "Ambiguous mixin property for scope.outside::Open.hot: scope.first::Open.hot, scope.second::Open.hot")
     {
-      RdfExporter(ns, Buf().out, Etc.dict0).start.spec(baseLib.spec("Probe")).end
+      RdfValidationShapes.compile(ns, baseLib.spec("Probe"))
     }
+  }
+
+  Void testRdfValidationShapes()
+  {
+    ns := XetoEnv.cur.resolveNamespace(["sys"])
+    lib := ns.compileTempLib(
+      Str<|Bare: Dict {}
+           Detail: Dict { ready, quantity: UnitQuantity? }
+           Result: Dict { detail: Detail, empty: Bare, quantity: UnitQuantity? }
+           Owner: Dict { results: Query<of:Detail, via:"next"> { wanted: Detail } }
+           Recursive: Dict { child: Recursive? }|>)
+    shapes := RdfValidationShapes.compile(ns, lib.spec("Result"))
+    rdf := shapes.turtleShapes
+    verify(shapes.resultShapeIri.endsWith("#Result/constraints"))
+    verify(rdf.contains("#Detail/constraints>"), rdf)
+    verify(rdf.contains("#Bare/constraints> a sh:NodeShape"), rdf)
+    verify(rdf.contains("sh:hasValue <http://xeto.dev/rdf/tag#ready>"), rdf)
+    verifyFalse(rdf.contains("sh:target"), rdf)
+    verifyFalse(rdf.contains("owl:imports"), rdf)
+    verifyFalse(rdf.contains("a rdfs:Class"), rdf)
+    verifyEq(countMatches(rdf, "#UnitQuantityShape/constraints> a sh:NodeShape"), 1)
+    recursive := RdfValidationShapes.compile(ns, lib.spec("Recursive"))
+    verifyEq(countMatches(recursive.turtleShapes, "#Recursive/constraints> a sh:NodeShape"), 1)
+    member := RdfValidationShapes.compile(ns, lib.spec("Owner").slot("results").slot("wanted"))
+    verify(member.resultShapeIri.endsWith("#Owner.results.wanted/constraints"))
+    verify(member.turtleShapes.contains("<${member.resultShapeIri}> a sh:NodeShape"))
+    verify(member.turtleShapes.contains("sh:hasValue <http://xeto.dev/rdf/tag#ready>"))
+    verifyErr(UnsupportedErr#) { RdfValidationShapes.compile(ns, ns.spec("sys::Str")) }
   }
 
   Void testEffectiveInheritanceAndMarkers()

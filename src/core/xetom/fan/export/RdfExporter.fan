@@ -159,9 +159,77 @@ class RdfExporter : Exporter
       }
   }
 
+  ** Compile only the requested type and nested shape dependencies using the
+  ** schema exporter's existing constraints, with no automatic record targets.
+  internal This validationShapes(Spec resultType)
+  {
+    this.explicitResultType = resultType
+    this.curLib = resultType.lib
+    namespaceVersions(ns, resultType.lib)
+    prefixDefs(resultType.lib)
+    pendingResultShapes.add(resultType)
+    emitted := Str:Bool[:]
+    while (!pendingResultShapes.isEmpty)
+    {
+      type := pendingResultShapes.removeAt(0)
+      if (emitted.containsKey(type.qname)) continue
+      emitted[type.qname] = true
+      // Declare the resolved type directly. Only references to other shapes
+      // need to look up and enqueue a spec.
+      this.isSys = false
+      w("<").w(validationShapeIri(type.lib, type.qname)).w("> a sh:NodeShape ;").nl
+      slots := ns.specx(type).slots.list.map |Spec s->Spec|
+      {
+        resolved := instanceSlot(type, s.name, ns.libs)
+        // Preserve metadata merged by specx on the effective declaration.
+        return resolved == null || resolved.qname == s.qname ? s : resolved
+      }
+      props := slots.findAll |Spec s->Bool| { !s.type.isMarker && hasFieldConstraint(s) }
+      markers := slots.findAll |Spec s->Bool| { s.type.isMarker }
+      typeConstraints(type, props, markers)
+      globalNames := Str:Bool[:]
+      ns.libs.each |lib|
+      {
+        lib.mixins.each |mix|
+        {
+          if (mix.base == null || !inheritsFieldsFrom(type, mix.base)) return
+          mix.globalsOwn.each |s| { globalNames[s.name] = true }
+        }
+      }
+      globalNames.each |_, name|
+      {
+        declarations := instanceSlotDeclarations(type, name, ns.libs)
+        if (declarations.size > 1)
+        {
+          tag := tagIri(name)
+          path := storedFieldPath(name)
+          w("  sh:property [ sh:path $path ; sh:maxCount 0 ] ; ").w(absentMarker(tag)).w(" ;").nl
+        }
+        else if (declarations.first?.isGlobal == true && hasFieldConstraint(declarations.first))
+          mixinGlobalConstraint(type, declarations.first)
+      }
+      endFieldShape
+    }
+    writeQuantityShape
+    writeUnitNameShape
+    return this
+  }
+
   private Str nodeShapeRef(Str name)
   {
-    return qnameToUri(name) + (name == "sys::UnitQuantityShape" ? "" : "-fields")
+    if (explicitResultType == null) return qnameToUri(name) + (name == "sys::UnitQuantityShape" ? "" : "-fields")
+    lib := requireQNameLibrary(name, "result shape")
+    split := name.index("::") ?: throw UnsupportedErr("Invalid result shape name: $name")
+    if (name != "sys::UnitQuantityShape")
+      pendingResultShapes.add(ns.spec(name, false) ?: lib.spec(name[split+2..-1]))
+    return "<${validationShapeIri(lib, name)}>"
+  }
+
+  ** Keep the full member path after the library qualifier.
+  internal static Str validationShapeIri(Lib lib, Str qname)
+  {
+    local := qname[lib.name.size+2..-1]
+    return "${libUri(lib)}#${local}/constraints"
   }
 
   private Void writeQuantityShape()
@@ -348,7 +416,7 @@ class RdfExporter : Exporter
     return this
   }
 
-  ** Apply the field shape to lookup records.
+  ** Shared constraints for schema export and query-result conformance.
   private Void lookupFieldShape(Spec type)
   {
     fields := nodeShapeRef(type.qname)
@@ -368,14 +436,23 @@ class RdfExporter : Exporter
     w(fields).w(" a sh:NodeShape ;").nl
   }
 
+  private Void typeConstraints(Spec x, Spec[] props, Spec[] markers)
+  {
+    if (x.isCompound && x.isOr)
+    {
+      w("  sh:nodeKind sh:BlankNodeOrIRI ;").nl
+    }
+    fieldConstraints(x, props, markers)
+  }
+
   ** Apply the same field contract to type shapes and mixin contributions.
   private Void fieldConstraints(Spec owner, Spec[] props, Spec[] markers)
   {
     props.each |slot|
     {
       // A lookup subtype resolves mixin metadata on its own effective slot.
-      // Inline Dicts use the requested contract.
-      scoped := slot is XSlotSpec
+      // Inline Dicts and explicit validation use the requested contract.
+      scoped := slot is XSlotSpec && explicitResultType == null
       if (scoped)
       {
         // Named Query members inherit the original field without a type shape
@@ -487,16 +564,20 @@ class RdfExporter : Exporter
     noMarker := absentMarker(tag)
     path := fieldPath(slot)
     w("  sh:or ( ")
+    // Reusable shapes have already resolved this field against the requested type.
     owners := Str[,]
     ambiguous := Str[,]
-    libs := ns.libs.dup
-    if (!libs.contains(curLib)) libs.add(curLib)
-    RdfRecordFitting.recordSpecs(libs).each |s|
+    if (explicitResultType == null)
     {
-      if (s.isEnum) return
-      declarations := instanceSlotDeclarations(s, slot.name, libs)
-      if (declarations.any |d| { !d.isGlobal }) owners.add(s.qname)
-      else if (declarations.size > 1) ambiguous.add(s.qname)
+      libs := ns.libs.dup
+      if (!libs.contains(curLib)) libs.add(curLib)
+      RdfRecordFitting.recordSpecs(libs).each |s|
+      {
+        if (s.isEnum) return
+        declarations := instanceSlotDeclarations(s, slot.name, libs)
+        if (declarations.any |d| { !d.isGlobal }) owners.add(s.qname)
+        else if (declarations.size > 1) ambiguous.add(s.qname)
+      }
     }
     classIris := |Str[] names->Str| { names.sort.map |name->Str| { qnameToUri(name) }.join(" ") }
     if (!owners.isEmpty)
@@ -553,7 +634,7 @@ class RdfExporter : Exporter
     }
 
     // build constraints
-    if (owner.isSugar && slot.isChoice)
+    if ((explicitResultType != null || owner.isSugar) && slot.isChoice)
     {
       w("  sh:node [ ").w(requestedChoiceConstraint(owner, slot)).w(" ] ;").nl
       return
@@ -939,8 +1020,9 @@ class RdfExporter : Exporter
     libs := ns.libs.dup
     if (!libs.contains(curLib)) libs.add(curLib)
     anchor := owner.isSugar ? owner.sugar.anchor : owner
+    explicitTargets := owner.qname == explicitResultType?.qname
     candidates := RdfRecordFitting.recordSpecs(libs)
-    candidates = candidates.findAll |s| { s.isa(anchor) }
+    if (!explicitTargets) candidates = candidates.findAll |s| { s.isa(anchor) }
     presenceByName := Str:Str[:]
     matches := members.map |member->Str|
     {
@@ -950,7 +1032,7 @@ class RdfExporter : Exporter
         {
           if (name == "id") return "[ sh:or ( [ sh:nodeKind sh:IRI ] [ sh:property [ sh:path <${tagIri(name)}> ; sh:minCount 1 ] ] ) ]"
           if (name == "spec") return "[ sh:property [ sh:path sys:spec ; sh:minCount 1 ] ]"
-          owners := RdfRecordFitting.choiceOwners(ns, candidates, libs, name, owner.isSugar).map |s->Str| { qnameToUri(s.qname) }.sort
+          owners := RdfRecordFitting.choiceOwners(ns, candidates, libs, name, explicitTargets || owner.isSugar, explicitTargets ? anchor : null).map |s->Str| { qnameToUri(s.qname) }.sort
           path := "<" + tagIri(name) + ">"
           stored := RdfRecordFitting.storedSlotOwners(ns, libs, name).map |s->Str| { qnameToUri(s.qname) }.sort
           return "[ " + RdfRecordFitting.storedPresenceShape(path, owners, stored) + " ]"
@@ -1706,9 +1788,10 @@ class RdfExporter : Exporter
     return !slot.type.isMarker && !slot.isQuery && slot.name != "id" && slot.name != "spec"
   }
 
+  ** Explicit validation checks the requested field by name across declarations.
   private Str fieldPath(Spec slot)
   {
-    if (usesSlotProperty(slot)) return qnameToUri(slot.qname)
+    if (explicitResultType == null && usesSlotProperty(slot)) return qnameToUri(slot.qname)
     return storedFieldPath(slot.name)
   }
 
@@ -2283,5 +2366,31 @@ class RdfExporter : Exporter
 
   private Bool needsUnitNames
   private Bool isSys
+  private Spec? explicitResultType
+  private Spec[] pendingResultShapes := Spec[,]
   private static const Regex queryPathRef := Regex<|(?:[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*::[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)|>
+}
+
+** Reusable constraints for explicit validation against a requested record type.
+** Consumers choose the records to validate with sh:targetNode.
+const class RdfValidationShapes
+{
+  static RdfValidationShapes compile(Namespace ns, Spec resultType)
+  {
+    if (!RdfRecordFitting.isRecordType(resultType)) throw UnsupportedErr("Explicit validation requires a record type: ${resultType.qname}")
+    buffer := Buf()
+    exporter := RdfExporter((MNamespace)ns, buffer.out, Etc.dict0)
+    exporter.validationShapes(resultType).flush
+    iri := RdfExporter.validationShapeIri(resultType.lib, resultType.qname)
+    return make(buffer.flip.readAllStr, iri)
+  }
+
+  private new make(Str turtleShapes, Str resultShapeIri)
+  {
+    this.turtleShapes = turtleShapes
+    this.resultShapeIri = resultShapeIri
+  }
+
+  const Str turtleShapes
+  const Str resultShapeIri
 }
