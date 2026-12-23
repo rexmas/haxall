@@ -193,7 +193,9 @@ class RdfTest : AbstractXetoTest
     verify(rdf.contains("sh:path temp:Reading.count ;\n    sh:datatype xsd:integer ;"))
     verify(rdf.contains("sh:minInclusive 1 ;"))
     verify(rdf.contains("sh:maxInclusive 60 ;"))
-    verify(rdf.contains("sh:path temp:Reading.value ;\n    sh:datatype xsd:double ;"))
+    value := rdf[rdf.index("sh:path temp:Reading.value ;")..-1].splitLines
+    verify(value.any |line| { line.contains("sh:or ( [ sh:datatype xsd:double ;") })
+    verify(value.any |line| { line.contains("sh:class qudt:QuantityValue ;") })
     verify(rdf.contains("sh:path temp:Reading.enabled ;\n    sh:datatype xsd:boolean ;"))
     verify(rdf.contains("sh:path temp:Reading.commissioned ;\n    sh:datatype xsd:date ;"))
     verify(rdf.contains("sh:path temp:Reading.code ;\n    sh:datatype temp:Code ;"))

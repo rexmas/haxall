@@ -113,18 +113,8 @@ class RdfExporter : Exporter
       if (target == null) throw UnsupportedErr("Mixin target not found: ${targetQname}")
       mixinShape(target, contributions)
     }
-    if (!quantityKeys.isEmpty)
-    {
-      qname("sys::UnitQuantityShape").w(" a sh:NodeShape ;").nl
-      w("  sh:nodeKind sh:IRI ;").nl
-      w("  sh:in (")
-      quantityKeys.keys.sort.each |key, i|
-      {
-        if (i > 0) w(" ")
-        qname("sys::UnitQuantity.$key")
-      }
-      w(") .").nl
-    }
+    writeQuantityShape
+    writeUnitNameShape
     quantityKeys.keys.sort.each |key|
     {
       qname("sys::UnitQuantity.$key").w(" a ").qname("sys::UnitQuantity")
@@ -145,6 +135,7 @@ class RdfExporter : Exporter
     {
       cls(spec)
       queryMemberClasses(spec.lib)
+      writeUnitNameShape
       return this
     }
     if (spec.isGlobal) return global(spec)
@@ -194,6 +185,20 @@ class RdfExporter : Exporter
     return qnameToUri(name) + (name == "sys::UnitQuantityShape" ? "" : "-fields")
   }
 
+  private Void writeQuantityShape()
+  {
+    if (quantityKeys.isEmpty) return
+    w(nodeShapeRef("sys::UnitQuantityShape")).w(" a sh:NodeShape ;").nl
+    w("  sh:nodeKind sh:IRI ;").nl
+    // Each library can contribute a node constraint, but sh:in is single-valued.
+    w("  sh:node [ sh:in (")
+    quantityKeys.keys.sort.each |key, i|
+    {
+      if (i > 0) w(" ")
+      qname("sys::UnitQuantity.$key")
+    }
+    w(") ] .").nl
+  }
 
 //////////////////////////////////////////////////////////////////////////
 // Preludes
@@ -750,16 +755,61 @@ class RdfExporter : Exporter
     return XetoUtil.libSpec(lib, local)
   }
 
+  ** Unit constraints on a Number can come from its bounds or fixed value.
+  private Unit[] requiredNumberUnits(Spec slot)
+  {
+    units := Unit[,]
+    units.addNotNull(metaUnit(slot))
+    units.addNotNull((slot.meta["minVal"] as Number)?.unit)
+    units.addNotNull((slot.meta["maxVal"] as Number)?.unit)
+    if (slot.meta.has("invariant")) units.addNotNull((slot.meta["val"] as Number)?.unit)
+    return units.unique
+  }
+
   private Bool isQuantityValueSlot(Spec slot)
   {
     slot.type.qname == "sys::Number" &&
-      (slot.meta["unit"] != null || slot.meta["quantity"] != null)
+      (!requiredNumberUnits(slot).isEmpty || metaQuantity(slot) != null ||
+       (slot.meta.missing("unitless") && slot.meta.missing("invariant")))
   }
 
   private Void quantityValueConstraint(Spec slot)
   {
-    w("    sh:node [").nl
+    units := requiredNumberUnits(slot)
+    allowsLiteral := units.isEmpty && metaQuantity(slot) == null
+    if (units.size > 1 || slot.meta.has("unitless") ||
+        (slot.meta.has("invariant") && (slot.meta["val"] as Number)?.unit == null))
+    {
+      w("    sh:in () ;").nl
+      return
+    }
+    if (allowsLiteral)
+    {
+      w("    sh:or ( [ sh:datatype xsd:double ;").nl
+      scalarConstraints(slot, "xsd:double")
+      w("    ] [").nl
+    }
+    else w("    sh:node [").nl
     w("      sh:class qudt:QuantityValue ;").nl
+    if (units.isEmpty)
+    {
+      needsUnitNames = true
+      w("      sh:node xetoRdf:QuantityUnitNameShape ;").nl
+    }
+    else if (qudt.ambiguousUnitNames.containsKey(qudt.unit(units.first)))
+      w("      sh:property [ sh:path xetoRdf:unitName ; sh:hasValue ").literal(units.first.name).w("^^xsd:string ; sh:maxCount 1 ] ;").nl
+    quantity := metaQuantity(slot)
+    quantityUnits := quantity == null ? null : qudt.unitsByQuantity.get(quantity, Str:Str[:])
+    if (quantityUnits != null)
+    {
+      names := quantityUnits.findAll |iri| { qudt.ambiguousUnitNames.containsKey(iri) }.keys.sort
+      if (!names.isEmpty)
+      {
+        w("      sh:property [ sh:path xetoRdf:unitName ; sh:in ( ")
+        names.each |name| { literal(name).w("^^xsd:string ") }
+        w(") ] ;").nl
+      }
+    }
     w("      sh:property [").nl
     w("        sh:path qudt:numericValue ;").nl
     w("        sh:datatype xsd:double ;").nl
@@ -782,15 +832,33 @@ class RdfExporter : Exporter
     w("      sh:property [").nl
     w("        sh:path qudt:unit ;").nl
     w("        sh:class qudt:Unit ;").nl
-    unit := metaUnit(slot)
-    if (unit != null)
-      w("        sh:hasValue ").w(qudt.unit(unit)).w(" ;").nl
-    quantity := metaQuantity(slot)
-    if (quantity != null) quantityKindConstraint(quantity, "        ")
+    if (!units.isEmpty)
+      w("        sh:hasValue ").w(qudt.unit(units.first)).w(" ;").nl
+    if (quantity != null)
+    {
+      w("        sh:in ( ").w(quantityUnits.vals.unique.sort.join(" ")).w(" ) ;").nl
+      quantityKindConstraint(quantity, "        ")
+    }
     w("        sh:minCount 1 ;").nl
     w("        sh:maxCount 1 ;").nl
     w("      ]").nl
-    w("    ] ;").nl
+    w(allowsLiteral ? "    ] ) ;" : "    ] ;").nl
+  }
+
+  private Void writeUnitNameShape()
+  {
+    if (!needsUnitNames) return
+    groups := qudt.ambiguousUnitNames
+    iris := groups.keys.sort
+    w("xetoRdf:QuantityUnitNameShape a sh:NodeShape ; sh:or (").nl
+    w("  [ sh:not [ sh:property [ sh:path qudt:unit ; sh:in ( ").w(iris.join(" ")).w(" ) ] ] ]").nl
+    iris.each |iri|
+    {
+      w("  [ sh:property [ sh:path qudt:unit ; sh:hasValue ").w(iri).w(" ] ; sh:property [ sh:path xetoRdf:unitName ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( ")
+      groups[iri].each |name| { literal(name).w("^^xsd:string ") }
+      w(") ] ]").nl
+    }
+    w(") .").nl
   }
 
   private Void quantityKindConstraint(UnitQuantity quantity, Str indent)
@@ -1404,6 +1472,7 @@ class RdfExporter : Exporter
     // A temporary library can be exported before it belongs to ns.versions.
     if (baseUri != null) checkProjectNamespace(lib.name, lib.version, lib)
     this.curLib = lib
+    this.needsUnitNames = false
     this.quantityKeys.clear
     this.instanceMemberSpecs.clear
     this.instanceChoices.clear
@@ -1772,7 +1841,10 @@ class RdfExporter : Exporter
     value := doubleLexical(num.toFloat.toStr, property)
     w(indent).w("  a qudt:QuantityValue ;").nl
     w(indent).w("  qudt:numericValue ").literal(value).w("^^xsd:double ;").nl
-    w(indent).w("  qudt:unit ").w(qudt.unit(unit)).nl
+    iri := qudt.unit(unit)
+    if (qudt.ambiguousUnitNames.containsKey(iri))
+      w(indent).w("  xetoRdf:unitName ").literal(unit.name).w("^^xsd:string ;").nl
+    w(indent).w("  qudt:unit ").w(iri).nl
   }
 
   private Void instanceMultiRef(Str property, Obj val, Str indent)
@@ -2137,6 +2209,7 @@ class RdfExporter : Exporter
 // Fields
 //////////////////////////////////////////////////////////////////////////
 
+  private Bool needsUnitNames
   private Bool isSys
   private static const Regex queryPathRef := Regex<|(?:[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*::[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)|>
 }
