@@ -147,7 +147,7 @@ class RdfExporter : Exporter
   {
     libraries := ns.libs.dup
     if (!libraries.contains(lib)) libraries.add(lib)
-    recordSpecs(libraries)
+    RdfRecordFitting.recordSpecs(libraries)
       .findAll |s| { s.parent?.isQuery == true }
       .sort |a, b| { a.qname <=> b.qname }
       .each |member|
@@ -157,27 +157,6 @@ class RdfExporter : Exporter
         if (member.lib == lib)
           member.slotsOwn.each |field| { if (usesSlotProperty(field)) slot(field) }
       }
-  }
-
-  ** Include named Query members when computing record type relationships.
-  private static Spec[] recordSpecs(Lib[] libraries)
-  {
-    definitions := Str:Spec[:]
-    libraries.each |library|
-    {
-      library.types.each |type| { definitions[type.qname] = type }
-      // Contributions are not record types, but their Query members are valid
-      // declared record types and must participate in reference fitting.
-      library.types.list.dup.addAll(library.mixins.list).each |Spec type|
-      {
-        type.slots.each |slot|
-        {
-          if (!slot.isQuery) return
-          slot.slots.each |member| { definitions[member.qname] = member }
-        }
-      }
-    }
-    return definitions.vals
   }
 
   private Str nodeShapeRef(Str name)
@@ -378,7 +357,7 @@ class RdfExporter : Exporter
     {
       libraries := ns.libs.dup
       if (!libraries.contains(curLib)) libraries.add(curLib)
-      inheritors := recordSpecs(libraries)
+      inheritors := RdfRecordFitting.recordSpecs(libraries)
         .findAll |candidate| { inheritsFieldsFrom(candidate, type) }
         .sort |a, b| { a.qname <=> b.qname }
       w("[ sh:not [ sh:property [ sh:path sys:spec ; sh:in ( ")
@@ -512,7 +491,7 @@ class RdfExporter : Exporter
     ambiguous := Str[,]
     libs := ns.libs.dup
     if (!libs.contains(curLib)) libs.add(curLib)
-    recordSpecs(libs).each |s|
+    RdfRecordFitting.recordSpecs(libs).each |s|
     {
       if (s.isEnum) return
       declarations := instanceSlotDeclarations(s, slot.name, libs)
@@ -574,6 +553,11 @@ class RdfExporter : Exporter
     }
 
     // build constraints
+    if (owner.isSugar && slot.isChoice)
+    {
+      w("  sh:node [ ").w(requestedChoiceConstraint(owner, slot)).w(" ] ;").nl
+      return
+    }
     sh := Str:Obj[:]
     sh.ordered = true
     fitting := null as Str
@@ -609,6 +593,32 @@ class RdfExporter : Exporter
         sh["class"] = "rdfs:Class"
       else
         sh["class"] = of == null ? "sys:Entity" : qnameToUri(of)
+      if (of == "sys::Dict")
+      {
+        sh.remove("class")
+        fitting = dictFitting()
+      }
+      else if (of != null && slot.of.isSugar)
+      {
+        sh.remove("class")
+        fitting = RdfRecordFitting(ns, curLib).fittingShape(slot.of)
+      }
+      else if (of != null && of != "sys::Entity")
+      {
+        libraries := ns.libs.dup
+        if (!libraries.contains(curLib)) libraries.add(curLib)
+        target := slot.of
+        members := RdfRecordFitting.recordSpecs(libraries).findAll |candidate|
+          { candidate.parent?.isQuery == true && candidate.fits(target) &&
+            !RdfRecordFitting.hasNominalClassPath(candidate, target) }
+        if (!members.isEmpty)
+        {
+          alternatives := members.map |member->Str| { qnameToUri(member.qname) }.unique.sort
+          alternatives.remove(sh["class"])
+          alternatives.insert(0, sh.remove("class"))
+          sh["or"] = "( " + alternatives.map |uri->Str| { "[ sh:class $uri ]" }.join(" ") + " )"
+        }
+      }
       if (type.isMultiRef) hasMaxCount = false
     }
     else if (type.isEnum)
@@ -649,6 +659,11 @@ class RdfExporter : Exporter
     if (hasMinCount) sh["minCount"] = "1"
     if (hasMaxCount) sh["maxCount"] = "1"
 
+    // A nominal lookup record exposes its own selection. For an inline
+    // value the containing slot can request a wider Choice than that record.
+    inlineChoice := slot.isChoice
+    if (inlineChoice)
+      w("  sh:or ( [ sh:nodeKind sh:BlankNode ; ").w(requestedChoiceConstraint(owner, slot)).w(" ] [ sh:nodeKind sh:IRI ; ")
     w("  sh:property [").nl
     w("    sh:path ").w(path).w(" ;").nl
     sh.each |v, n| { w("    sh:").w(n).w(" ").w(v).w(" ;").nl }
@@ -673,7 +688,7 @@ class RdfExporter : Exporter
     }
     if (isQuantityValue) quantityValueConstraint(slot)
     if (datatype != null) scalarConstraints(slot, datatype)
-    w("  ] ;").nl
+    w(inlineChoice ? "  ] ; ] ) ;" : "  ] ;").nl
   }
 
   ** Query metadata is checked at export even though the slot has no field constraint.
@@ -914,6 +929,48 @@ class RdfExporter : Exporter
     w(") ;").nl
   }
 
+  ** A record can fit the requested type with a different Choice contract.
+  private Str requestedChoiceConstraint(Spec owner, Spec slot)
+  {
+    members := choiceMembers(slot)
+    multi := MChoice.multiChoice(slot)
+    if (members.isEmpty) return slot.isMaybe ? "" : "sh:in ()"
+    if (multi && slot.isMaybe) return ""
+    libs := ns.libs.dup
+    if (!libs.contains(curLib)) libs.add(curLib)
+    anchor := owner.isSugar ? owner.sugar.anchor : owner
+    candidates := RdfRecordFitting.recordSpecs(libs)
+    candidates = candidates.findAll |s| { s.isa(anchor) }
+    presenceByName := Str:Str[:]
+    matches := members.map |member->Str|
+    {
+      fields := member.slots.names.dup.sort.map |name->Str|
+      {
+        return presenceByName.getOrAdd(name) |->Str|
+        {
+          if (name == "id") return "[ sh:or ( [ sh:nodeKind sh:IRI ] [ sh:property [ sh:path <${tagIri(name)}> ; sh:minCount 1 ] ] ) ]"
+          if (name == "spec") return "[ sh:property [ sh:path sys:spec ; sh:minCount 1 ] ]"
+          owners := RdfRecordFitting.choiceOwners(ns, candidates, libs, name, owner.isSugar).map |s->Str| { qnameToUri(s.qname) }.sort
+          path := "<" + tagIri(name) + ">"
+          stored := RdfRecordFitting.storedSlotOwners(ns, libs, name).map |s->Str| { qnameToUri(s.qname) }.sort
+          return "[ " + RdfRecordFitting.storedPresenceShape(path, owners, stored) + " ]"
+        }
+      }
+      return fields.size == 1 ? fields.first : "[ sh:and ( " + fields.join(" ") + " ) ]"
+    }
+    if (multi) return "sh:or ( " + matches.join(" ") + " )"
+    selections := members.map |member,i->Str|
+    {
+      // A more specific match displaces its parent for single Choice.
+      descendants := Str[,]
+      members.each |other,j| { if (i != j && other.isa(member)) descendants.add(matches[j]) }
+      if (descendants.isEmpty) return matches[i]
+      return "[ sh:node " + matches[i] + " ; sh:not [ sh:or ( " + descendants.join(" ") + " ) ] ]"
+    }
+    if (slot.isMaybe) selections.add("[ sh:not [ sh:or ( " + matches.join(" ") + " ) ] ]")
+    return "sh:xone ( " + selections.join(" ") + " )"
+  }
+
   private Spec[] choiceMembers(Spec slot)
   {
     // The declared slot type defines the selected branch. For an intermediate
@@ -1008,7 +1065,22 @@ class RdfExporter : Exporter
   private Str inlineFitting(Spec type)
   {
     predicate := "sh:class " + qnameToUri(type.qname)
+    if (type.qname == "sys::Dict") predicate = dictFitting()
+    else if (type.isSugar) predicate = RdfRecordFitting(ns, curLib).fittingShape(type)
     return "sh:or ( [ sh:property [ sh:path sys:spec ; sh:maxCount 0 ] ] [ $predicate ] )"
+  }
+
+  private Str dictFitting()
+  {
+    predicate := "sh:class " + qnameToUri("sys::Dict")
+    libs := ns.libs.dup
+    if (!libs.contains(curLib)) libs.add(curLib)
+    unions := RdfRecordFitting.recordSpecs(libs)
+      .findAll |s| { s.base?.qname == "sys::Or" && RdfRecordFitting.isRecordType(s) }
+      .sort |a, b| { a.qname <=> b.qname }
+    if (unions.isEmpty) return predicate
+    branches := unions.map |s->Str| { "[ sh:class " + qnameToUri(s.qname) + " ]" }
+    return "sh:or ( [ $predicate ] " + branches.join(" ") + " )"
   }
 
   private Void validateListItemType(Spec slot, Spec? of)

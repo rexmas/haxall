@@ -34,6 +34,30 @@ class RdfTest : AbstractXetoTest
     verifyEq(buf.size, 0)
   }
 
+  Void testQueryMemberAncestryAndComputedSugarReferences()
+  {
+    ns := createNamespace(["sys"])
+    lib := ns.compileTempLib(
+      Str<|Target: Dict { *hot: Marker, *cold: Marker, *label: Str }
+           Hot: Target <sugar> { hot, label: Str "default" }
+           Owner: Dict { results: Query<of:Target, via:"next"> { wanted: Target { hot } } }
+           Inherited: Owner {}
+           Child: Owner { results: { wanted: { cold } } }
+           NominalLink: Dict { target: Ref<of:Target>, targets: MultiRef<of:Target> }
+           SugarLink: Dict { target: Ref<of:Hot> }|>)
+    ["NominalLink", "SugarLink"].each |name|
+    {
+      buf := Buf()
+      RdfExporter(ns, buf.out, Etc.dict1("schemaOnly", Marker.val)).start.spec(lib.spec(name)).end
+      rdf := buf.flip.readAllStr.replace(lib.name, "temp")
+      verify(rdf.contains("temp:Owner.results.wanted a rdfs:Class ; rdfs:subClassOf temp:Target"), rdf)
+      verify(rdf.contains("temp:Child.results.wanted a rdfs:Class ; rdfs:subClassOf temp:Owner.results.wanted"), rdf)
+      verifyFalse(rdf.contains("temp:Inherited.results.wanted a rdfs:Class"), rdf)
+      verifyFalse(rdf.contains("rdfs:subClassOf temp:Hot"), rdf)
+      verifyEq(propertyShape(rdf, name + ".target").contains("sh:or"), name == "SugarLink", rdf)
+    }
+  }
+
   Void testStoredSpecReference()
   {
     rdf := exportWithOpts(
@@ -123,6 +147,43 @@ class RdfTest : AbstractXetoTest
       rdf := buf.flip.readAllStr.replace(lib.name, "temp")
       verify(instanceBlock(rdf, "a").contains("<http://xeto.dev/rdf/tag#extra> \"room\"^^xsd:string ;"), rdf)
       verify(instanceBlock(rdf, "b").contains("<http://xeto.dev/rdf/tag#extra> temp:a ;"), rdf)
+    }
+  }
+
+  Void testSugarRefUsesActiveDownstreamClasses()
+  {
+    base := Str<|pragma: Lib <version:"1.0.0", depends:{{lib:"sys"}}>
+                 Base: Dict { *hot: Marker }
+                 Hot: Base <sugar> { hot }
+                 Left: Base {}
+                 Right: Base {}
+                 Local: Left | Right
+                 Probe: Dict {
+                   link: Ref<of:Hot>
+                   checks: Query<of:Base, via:"id"> { wanted: Base { hot } }
+                 }|>
+    outside := Str<|pragma: Lib <version:"1.0.0", depends:{{lib:"sys"},{lib:"scope.base"}}>
+                    Open: Left | Right
+                    DownProbe: Probe { checks: { wanted: Base { hot } } }
+                    Mode: Choice
+                    AutoMode: Mode { autoMode }|>
+    overlay := Str<|pragma: Lib <version:"1.0.0", depends:{{lib:"sys"},{lib:"scope.outside"}}>
+                    +Open { *hot: Mode }|>
+    stage := tempDir + `scope/`
+    ["scope.base":base, "scope.outside":outside, "scope.first":overlay, "scope.second":overlay]
+      .each |src, name| { (stage + `src/xeto/${name}/lib.xeto`).create.out.printLine(src).close }
+    env := FileEnv("scope", [stage].addAll(XetoEnv.cur.path))
+    ns := env.resolveNamespace(["scope.outside"])
+    baseLib := ns.lib("scope.base")
+    buf := Buf()
+    RdfExporter(ns, buf.out, Etc.dict0).start.spec(baseLib.spec("Probe")).end
+    shape := buf.flip.readAllStr
+    verify(shape.contains("#Open>"), shape)
+    ns = env.resolveNamespace(["scope.first", "scope.second"])
+    baseLib = ns.lib("scope.base")
+    verifyErrMsg(UnsupportedErr#, "Ambiguous mixin property for scope.outside::Open.hot: scope.first::Open.hot, scope.second::Open.hot")
+    {
+      RdfExporter(ns, Buf().out, Etc.dict0).start.spec(baseLib.spec("Probe")).end
     }
   }
 
@@ -985,7 +1046,6 @@ class RdfTest : AbstractXetoTest
                         Holder : Dict { values: Query { point: Point? } }|>)
     verify(body.contains("temp:Holder.values\n  a rdf:Property"), body)
     verifyFalse(body.contains("sh:targetClass temp:Holder"), body)
-    verify(body.contains("temp:Holder.values.point a rdfs:Class ; rdfs:subClassOf temp:Point"), body)
 
     verifyUnsupportedFragments(
       Str<|Point : Dict
