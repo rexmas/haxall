@@ -29,10 +29,10 @@ class FieldTests(unittest.TestCase):
             @prefix xetoRdf: <http://xeto.dev/rdf#> .
         """
 
-    def check(self, spec, fields, expected):
-        with self.subTest(spec=spec, fields=fields):
+    def check(self, spec, fields, expected, related=""):
+        with self.subTest(spec=spec, fields=fields, related=related):
             record = f"ex:rec a sys:Entity, ex:{spec} ; sys:spec ex:{spec} ; {fields} ."
-            data = Graph().parse(data=self.prefixes + record, format="turtle")
+            data = Graph().parse(data=self.prefixes + record + related, format="turtle")
             conforms, _, report = validate(data, shacl_graph=self.schema,
                                            ont_graph=self.schema, inference="rdfs")
             self.assertEqual(conforms, expected, report)
@@ -75,6 +75,20 @@ class FieldTests(unittest.TestCase):
         self.check("Start", "", False)
         member = self.ex["Start.required.wanted"]
         self.assertIn((member, RDFS.subClassOf, self.ex.Node), self.schema)
+
+    def test_inline_sugar(self):
+        for fields, expected in [
+            ('xetoRdf:hasMarker tag:hot ; ex:Target.label "ok"', True),
+            ('ex:Target.label "ok"', False),
+            ("xetoRdf:hasMarker tag:hot", False),
+        ]:
+            self.check("Envelope", f"ex:Envelope.value [ a ex:Target ; {fields} ]", expected)
+
+    def test_ref_sugar(self):
+        # A Ref checks fitting only. The target need not supply Hot.label.
+        for fields, expected in [("xetoRdf:hasMarker tag:hot", True), ("", False)]:
+            target = f" ex:target a sys:Entity, ex:Target ; sys:spec ex:Target ; {fields} ."
+            self.check("Holder", "ex:Holder.targetRef ex:target", expected, target)
 
 
 if __name__ == "__main__":

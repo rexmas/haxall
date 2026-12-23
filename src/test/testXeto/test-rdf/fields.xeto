@@ -21,3 +21,8 @@ Start: Dict {
   reach: Query<of:Node, via:"next+">
   required: Query<of:Node, via:"next"> { wanted: Node }
 }
+
+Target: Dict { *hot: Marker, *label: Str }
+Hot: Target <sugar> { hot, label: Str "default" }
+Envelope: Dict { value: Hot }
+Holder: Dict { targetRef: Ref<of:Hot> }
